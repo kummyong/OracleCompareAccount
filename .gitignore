@@ -1,0 +1,25 @@
+# User Specific
+config.ini
+*.log
+
+# Python
+__pycache__/
+*.pyc
+venv/
+.env
+
+# Reports
+report.md
+report_llm.json
+summary.txt
+diff_report.sql
+report_sqlite.md
+report_sqlite_llm.json
+
+# Test DBs
+source.db
+target.db
+
+# IDE
+.vscode/
+.idea/
