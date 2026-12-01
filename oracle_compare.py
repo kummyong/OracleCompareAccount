@@ -203,7 +203,7 @@ def write_section_metadata(f, title, stats, results):
 
 def write_section_plsql(f, stats, results):
     """PL/SQL 섹션 출력"""
-    f.write("## 3. PL/SQL 소스 코드 비교\n\n")
+    f.write("## 5. PL/SQL 소스 코드 비교\n\n")
     f.write(f"> **📊 요약**: 전체 **{stats['total']}**건 | ✅ 일치 **{stats['match']}** | 🔴 불일치 **{stats['diff'] + stats['src_only'] + stats['tgt_only']}**\n\n")
 
     # 불일치 항목 상세
@@ -230,14 +230,29 @@ def write_section_plsql(f, stats, results):
 
 def main():
     print("=== Oracle 스키마 및 PL/SQL 비교 도구 ===")
-    
+
     config = load_config()
-    
+
     conn_src = get_connection(config, "SOURCE")
+    conn_tgt = None
+    try:
+        conn_tgt = get_connection(config, "TARGET")
+        run_compare(conn_src, conn_tgt)
+    finally:
+        # 예외 발생 시에도 커넥션 정리 (커넥션 종료 시 하위 커서도 함께 정리됨)
+        for conn in (conn_tgt, conn_src):
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    print(f"\n✅ 비교 완료! 리포트가 생성되었습니다: {REPORT_FILE}")
+
+def run_compare(conn_src, conn_tgt):
     cur_src = conn_src.cursor()
-    conn_tgt = get_connection(config, "TARGET")
     cur_tgt = conn_tgt.cursor()
-    
+
     print("\n메타데이터를 추출 및 비교 중...")
     src_tables = fetch_table_metadata(cur_src)
     tgt_tables = fetch_table_metadata(cur_tgt)
@@ -303,7 +318,7 @@ def main():
         f.write(f"| PL/SQL | {stat_plsql['total']} | {stat_plsql['match']} | {stat_plsql['total'] - stat_plsql['match']} |\n\n")
         
         # 1. Invalid 객체
-        f.write(## 1. Invalid 객체 현황\n\n")
+        f.write("## 1. Invalid 객체 현황\n\n")
         if src_invalid or tgt_invalid:
             f.write("| DB | Invalid 객체 목록 |\n| :--- | :--- |\n")
             f.write(f"| Source | {'<br>'.join(src_invalid) if src_invalid else '없음'} |\n")
@@ -322,14 +337,7 @@ def main():
         write_section_plsql(f, stat_plsql, res_plsql)
 
     cur_src.close()
-    conn_src.close()
     cur_tgt.close()
-    conn_tgt.close()
-    
-    print(f"\n✅ 비교 완료! 리포트가 생성되었습니다: {REPORT_FILE}")
-
-if __name__ == "__main__":
-    main()
 
 if __name__ == "__main__":
     main()
