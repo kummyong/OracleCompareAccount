@@ -7,6 +7,7 @@ Oracle DB의 두 스키마(Source vs Target)를 비교하여 차이점(Diff) 리
 *   **테이블 컬럼 단위 Diff:** `NUMBER(p,s)`, `VARCHAR2(n CHAR/BYTE)`, `DATE`, `CLOB`, `DEFAULT` 값을 정확히 포맷하고 `BIN$` 휴지통 테이블을 제외한 뒤 추가/삭제/변경 컬럼만 추출
 *   **제약조건 & 인덱스 정밀 비교:** 컬럼 구성(`USER_CONS_COLUMNS`, `USER_IND_COLUMNS`), FK 참조 대상/DELETE_RULE, CHECK 조건식, 함수 기반 인덱스 표현식 포함 및 `SYS_C00...` 자동 생성 이름 정규화
 *   **뷰 & 시퀀스 비교:** `USER_VIEWS` 소스 Diff 및 `USER_SEQUENCES` 속성 비교
+*   **스키마명이 달라도 정확한 비교:** 기본값·CHECK 조건·인덱스 표현식·뷰·FK 대상에서 접속 스키마 접두어(`"SCOTT".`)를 제거하고, IDENTITY 컬럼의 내부 시퀀스(`ISEQ$$_nnn`)는 `DEFAULT IDENTITY`로 정규화하여 비교 (시퀀스 비교에서는 제외)
 *   **PL/SQL 비교:** Procedure, Function, Package, Trigger(활성 상태 포함) 소스 코드를 공백/개행 정규화 후 SHA-256 해시 및 Unified Diff로 비교
 *   **가독성 높은 리포트:**
     *   `report.md`: 요약 대시보드, 접기/펼치기 기능이 적용된 상세 리포트

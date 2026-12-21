@@ -5,11 +5,14 @@ import os
 import sys
 
 from compare_core import (
+    assign_unique_keys,
     compare_common_metadata,
     compare_source_objects,
     compare_table_metadata,
     format_oracle_data_type,
+    is_identity_sequence_name,
     is_system_generated_name,
+    strip_schema_prefix,
     write_reports,
 )
 
@@ -55,7 +58,13 @@ def get_connection(config: configparser.ConfigParser, section: str):
         sys.exit(1)
 
 
-def fetch_table_metadata(cursor) -> dict:
+def fetch_current_schema(cursor) -> str:
+    """Return the schema the session resolves unqualified names against."""
+    cursor.execute("SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') FROM dual")
+    return cursor.fetchone()[0]
+
+
+def fetch_table_metadata(cursor, schema=None) -> dict:
     """Fetch table column definitions excluding Recyclebin (BIN$) tables."""
     query = """
     SELECT
@@ -98,33 +107,36 @@ def fetch_table_metadata(cursor) -> dict:
             char_used=char_used,
             nullable=nullable,
             data_default=d_default,
+            schema=schema,
         )
     return tables
 
 
-def _normalize_search_condition(value) -> str:
+def _normalize_search_condition(value, schema=None) -> str:
     if value is None:
         return ""
-    return " ".join(str(value).split())
+    return " ".join(strip_schema_prefix(str(value), schema).split())
 
 
-def build_constraints_map(constraint_rows, col_rows) -> dict:
+def build_constraints_map(constraint_rows, col_rows, schema=None) -> dict:
     """Build comparable constraint map with column lists and normalized SYS_* names.
 
     constraint_rows: (constraint_name, table_name, constraint_type, status,
-                      search_condition, r_table_name, r_columns_dummy_or_name, delete_rule)
+                      search_condition, r_owner, r_table_name, r_constraint_name, delete_rule)
     col_rows: (constraint_name, column_name, position)
+    schema: 접속 스키마명. CHECK 조건/FK 대상의 자기 스키마 접두어를 제거하는 데 사용.
     """
     cols_by_cons = {}
     for c_name, col_name, _pos in col_rows:
         cols_by_cons.setdefault(c_name, []).append(col_name)
 
-    constraints = {}
+    entries = []
     for row in constraint_rows:
-        c_name, t_name, c_type, status, search_cond, r_table, r_cons, delete_rule = row
+        (c_name, t_name, c_type, status, search_cond,
+         r_owner, r_table, r_cons, delete_rule) = row
         cols = cols_by_cons.get(c_name, [])
         cols_str = ", ".join(cols) if cols else "-"
-        cond_str = _normalize_search_condition(search_cond)
+        cond_str = _normalize_search_condition(search_cond, schema)
 
         if is_system_generated_name(c_name):
             # DB마다 자동 생성 번호(SYS_C00xxx)가 달라 오탐되는 것을 방지하기 위해 의미 기반 키 사용
@@ -137,17 +149,27 @@ def build_constraints_map(constraint_rows, col_rows) -> dict:
         if cond_str:
             parts.append(f"CHECK({cond_str})")
         if c_type == "R" and (r_table or r_cons):
-            ref = f"REF {r_table or r_cons}"
+            if r_table:
+                target = r_table
+            elif r_cons and not is_system_generated_name(r_cons):
+                target = r_cons
+            else:
+                # 참조 대상 조회 권한이 없고 이름도 자동 생성이면 DB마다 달라지므로 숨김
+                target = "(unknown)"
+            # 같은 스키마를 참조하면 소유자를 생략 (Source/Target 스키마명이 달라도 일치)
+            if r_owner and schema and r_owner.upper() != schema.upper():
+                target = f"{r_owner}.{target}"
+            ref = f"REF {target}"
             if delete_rule and delete_rule != "NO ACTION":
                 ref += f" ON DELETE {delete_rule}"
             parts.append(ref)
         parts.append(status)
-        constraints[key] = " - ".join(parts)
+        entries.append((key, " - ".join(parts)))
 
-    return constraints
+    return assign_unique_keys(entries)
 
 
-def fetch_constraints(cursor) -> dict:
+def fetch_constraints(cursor, schema=None) -> dict:
     """Fetch constraints with column compositions, FK targets, and CHECK conditions."""
     cons_query = """
     SELECT
@@ -156,11 +178,14 @@ def fetch_constraints(cursor) -> dict:
         c.constraint_type,
         c.status,
         c.search_condition,
+        c.r_owner,
         rc.table_name AS r_table_name,
         c.r_constraint_name,
         c.delete_rule
     FROM user_constraints c
-    LEFT JOIN user_constraints rc ON rc.constraint_name = c.r_constraint_name
+    LEFT JOIN all_constraints rc
+           ON rc.owner = c.r_owner
+          AND rc.constraint_name = c.r_constraint_name
     WHERE c.constraint_type IN ('P', 'R', 'U', 'C')
       AND c.table_name NOT LIKE 'BIN$%'
     ORDER BY c.table_name, c.constraint_name
@@ -177,10 +202,10 @@ def fetch_constraints(cursor) -> dict:
     cursor.execute(col_query)
     col_rows = list(cursor)
 
-    return build_constraints_map(constraint_rows, col_rows)
+    return build_constraints_map(constraint_rows, col_rows, schema)
 
 
-def build_indexes_map(index_rows, col_rows, expr_rows=None) -> dict:
+def build_indexes_map(index_rows, col_rows, expr_rows=None, schema=None) -> dict:
     """Build comparable index map with column lists/expressions and normalized SYS_* names.
 
     index_rows: (index_name, table_name, index_type, uniqueness, status)
@@ -190,7 +215,7 @@ def build_indexes_map(index_rows, col_rows, expr_rows=None) -> dict:
     expr_map = {}
     if expr_rows:
         for i_name, pos, expr in expr_rows:
-            expr_map[(i_name, pos)] = _normalize_search_condition(expr)
+            expr_map[(i_name, pos)] = _normalize_search_condition(expr, schema)
 
     cols_by_idx = {}
     for i_name, col_name, pos, descend in col_rows:
@@ -199,19 +224,19 @@ def build_indexes_map(index_rows, col_rows, expr_rows=None) -> dict:
             label = f"{label} DESC"
         cols_by_idx.setdefault(i_name, []).append(label)
 
-    indexes = {}
+    entries = []
     for i_name, t_name, idx_type, uniqueness, status in index_rows:
         cols_str = ", ".join(cols_by_idx.get(i_name, [])) or "-"
         if is_system_generated_name(i_name):
             key = f"{t_name} [SYS:{uniqueness}] ({cols_str})"
         else:
             key = i_name
-        indexes[key] = f"{t_name} [{uniqueness}/{idx_type}] ({cols_str}) - {status}"
+        entries.append((key, f"{t_name} [{uniqueness}/{idx_type}] ({cols_str}) - {status}"))
 
-    return indexes
+    return assign_unique_keys(entries)
 
 
-def fetch_indexes(cursor) -> dict:
+def fetch_indexes(cursor, schema=None) -> dict:
     """Fetch indexes including column lists and function-based index expressions."""
     idx_query = """
     SELECT index_name, table_name, index_type, uniqueness, status
@@ -241,10 +266,10 @@ def fetch_indexes(cursor) -> dict:
     cursor.execute(expr_query)
     expr_rows = list(cursor)
 
-    return build_indexes_map(index_rows, col_rows, expr_rows)
+    return build_indexes_map(index_rows, col_rows, expr_rows, schema)
 
 
-def fetch_views(cursor) -> dict:
+def fetch_views(cursor, schema=None) -> dict:
     """Fetch view SQL definitions from USER_VIEWS."""
     query = """
     SELECT view_name, text
@@ -254,7 +279,8 @@ def fetch_views(cursor) -> dict:
     cursor.execute(query)
     views = {}
     for view_name, text in cursor:
-        views[view_name] = {"type": "VIEW", "source": str(text) if text is not None else ""}
+        source = strip_schema_prefix(str(text), schema) if text is not None else ""
+        views[view_name] = {"type": "VIEW", "source": source}
     return views
 
 
@@ -268,6 +294,9 @@ def fetch_sequences(cursor) -> dict:
     cursor.execute(query)
     sequences = {}
     for name, min_v, max_v, inc_by, cycle_f, order_f, cache_sz in cursor:
+        if is_identity_sequence_name(name):
+            # IDENTITY 컬럼의 내부 시퀀스는 DB마다 번호가 달라 비교에서 제외 (컬럼 쪽에서 IDENTITY로 비교)
+            continue
         sequences[name] = (
             f"MIN={min_v}, MAX={max_v}, INC={inc_by}, "
             f"CYCLE={cycle_f}, ORDER={order_f}, CACHE={cache_sz}"
@@ -314,18 +343,21 @@ def fetch_invalid_objects(cursor) -> list:
 
 def run_compare(conn_src, conn_tgt):
     with conn_src.cursor() as cur_src, conn_tgt.cursor() as cur_tgt:
+        schema_src = fetch_current_schema(cur_src)
+        schema_tgt = fetch_current_schema(cur_tgt)
+
         print("\n메타데이터를 추출 및 비교 중...")
         stat_tab, res_tab = compare_table_metadata(
-            fetch_table_metadata(cur_src), fetch_table_metadata(cur_tgt)
+            fetch_table_metadata(cur_src, schema_src), fetch_table_metadata(cur_tgt, schema_tgt)
         )
         stat_cons, res_cons = compare_common_metadata(
-            fetch_constraints(cur_src), fetch_constraints(cur_tgt)
+            fetch_constraints(cur_src, schema_src), fetch_constraints(cur_tgt, schema_tgt)
         )
         stat_idx, res_idx = compare_common_metadata(
-            fetch_indexes(cur_src), fetch_indexes(cur_tgt)
+            fetch_indexes(cur_src, schema_src), fetch_indexes(cur_tgt, schema_tgt)
         )
         stat_views, res_views = compare_source_objects(
-            fetch_views(cur_src), fetch_views(cur_tgt)
+            fetch_views(cur_src, schema_src), fetch_views(cur_tgt, schema_tgt)
         )
         stat_seqs, res_seqs = compare_common_metadata(
             fetch_sequences(cur_src), fetch_sequences(cur_tgt)
