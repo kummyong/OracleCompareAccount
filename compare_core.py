@@ -6,12 +6,81 @@ import json
 import re
 from datetime import datetime
 
-_SYS_NAME_RE = re.compile(r"^SYS_(?:C|IL|LOB|PLSQL_|IOT_)[A-Za-z0-9_$]+$", re.IGNORECASE)
+# Oracle이 자동 생성하는 이름 패턴만 정확히 매칭 (SYS_CUSTOMER_PK 같은 사용자 정의 이름 오인 방지)
+#   SYS_C0012345, SYS_IL0000012345C00003$$, SYS_LOB0000012345C00003$$,
+#   SYS_IOT_TOP_12345, SYS_IOT_OVER_12345
+_SYS_NAME_RE = re.compile(
+    r"^SYS_(?:C\d+|IL\d+C\d+\$\$|LOB\d+C\d+\$\$|IOT_(?:TOP|OVER)_\d+)$",
+    re.IGNORECASE,
+)
+
+# 12c+ IDENTITY 컬럼용 내부 시퀀스 (ISEQ$$_75839)
+_IDENTITY_SEQ_RE = re.compile(r"^ISEQ\$\$_\d+$", re.IGNORECASE)
+
+# IDENTITY 컬럼의 DATA_DEFAULT: "SCOTT"."ISEQ$$_75839".nextval (스키마 접두어는 선택)
+_IDENTITY_DEFAULT_RE = re.compile(
+    r'^(?:(?:"[^"]+"|[A-Za-z0-9_$#]+)\.)?"?ISEQ\$\$_\d+"?\.nextval$',
+    re.IGNORECASE,
+)
 
 
 def is_system_generated_name(name: str) -> bool:
     """Return True if an Oracle object name looks system-generated (e.g. SYS_C0012345)."""
     return bool(name and _SYS_NAME_RE.match(name))
+
+
+def is_identity_sequence_name(name: str) -> bool:
+    """Return True for internal IDENTITY-column sequences (ISEQ$$_nnnn)."""
+    return bool(name and _IDENTITY_SEQ_RE.match(name))
+
+
+def strip_schema_prefix(text, schema):
+    """Remove references to the connected schema ("SCOTT". / SCOTT.) from text.
+
+    Source와 Target의 스키마명이 다르면(scott vs scott_dev) 정의가 같아도 불일치로
+    판정되므로, 비교 전에 자기 스키마 접두어를 제거한다.
+    """
+    if not text or not schema:
+        return text
+    escaped = re.escape(schema)
+    text = re.sub(rf'"{escaped}"\.', "", text, flags=re.IGNORECASE)
+    text = re.sub(rf'(?<![A-Za-z0-9_$#"]){escaped}\.', "", text, flags=re.IGNORECASE)
+    return text
+
+
+def normalize_default(data_default, schema=None):
+    """Normalize a column DEFAULT expression for comparison.
+
+    - IDENTITY 컬럼의 내부 시퀀스 참조는 'IDENTITY'로 치환 (DB마다 번호가 다름)
+    - 접속 스키마 접두어 제거
+    """
+    if data_default is None:
+        return None
+    text = str(data_default).strip()
+    if not text:
+        return None
+    if _IDENTITY_DEFAULT_RE.match(text):
+        return "IDENTITY"
+    return strip_schema_prefix(text, schema)
+
+
+def assign_unique_keys(entries):
+    """Build a dict from (key, value) pairs without silently dropping duplicates.
+
+    의미 기반 키(SYS_* 정규화 키)가 겹치면 값 기준으로 정렬한 뒤 ' #2', ' #3' 접미어를
+    붙여 모든 항목을 보존한다 (Source/Target 양쪽에서 같은 순서가 되도록 결정적으로 처리).
+    """
+    grouped = {}
+    for key, value in entries:
+        grouped.setdefault(key, []).append(value)
+
+    result = {}
+    for key, values in grouped.items():
+        values = sorted(values)
+        result[key] = values[0]
+        for i, value in enumerate(values[1:], start=2):
+            result[f"{key} #{i}"] = value
+    return result
 
 
 def normalize_source(code: str) -> str:
@@ -31,6 +100,7 @@ def format_oracle_data_type(
     char_used=None,
     nullable: str = "Y",
     data_default=None,
+    schema=None,
 ) -> str:
     """Format Oracle column metadata into accurate SQL-like type definitions."""
     dtype = (data_type or "").upper()
@@ -69,10 +139,9 @@ def format_oracle_data_type(
     null_str = "NULL" if nullable == "Y" else "NOT NULL"
     parts = [type_str, null_str]
 
-    if data_default is not None:
-        default_str = str(data_default).strip()
-        if default_str:
-            parts.append(f"DEFAULT {default_str}")
+    default_str = normalize_default(data_default, schema)
+    if default_str:
+        parts.append(f"DEFAULT {default_str}")
 
     return " ".join(parts)
 
