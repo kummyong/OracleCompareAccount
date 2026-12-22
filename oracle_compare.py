@@ -34,6 +34,21 @@ def load_config(config_path: str = CONFIG_FILE) -> configparser.ConfigParser:
     return config
 
 
+THICK_REQUIRED_CODES = ("DPY-3001", "DPY-3010", "DPY-3015", "ORA-12660")
+
+
+def enable_thick_mode(oracledb, lib_dir: str):
+    """lib_dir이 있으면 Thick 모드를 켭니다. 'auto'면 PATH에서 Oracle Client를 찾습니다."""
+    lib_dir = (lib_dir or "").strip().strip('"')
+    if not lib_dir:
+        return
+    # 같은 값으로 여러 번 불러도 처음 한 번만 적용됩니다.
+    if lib_dir.lower() == "auto":
+        oracledb.init_oracle_client()
+    else:
+        oracledb.init_oracle_client(lib_dir=lib_dir)
+
+
 def get_connection(config: configparser.ConfigParser, section: str):
     """Connect to Oracle DB using python-oracledb (Thin mode by default)."""
     try:
@@ -42,6 +57,17 @@ def get_connection(config: configparser.ConfigParser, section: str):
         print(
             "오류: 'oracledb' 패키지가 설치되어 있지 않습니다. "
             "'pip install oracledb'로 설치해 주세요."
+        )
+        sys.exit(1)
+
+    lib_dir = os.environ.get("ORACLE_CLIENT_LIB_DIR") or config.get("ORACLE", "CLIENT_LIB_DIR", fallback="")
+    try:
+        enable_thick_mode(oracledb, lib_dir)
+    except Exception as e:
+        print(
+            f"오류: Oracle Client를 불러오지 못했습니다 (CLIENT_LIB_DIR={lib_dir!r}). "
+            "oci.dll이 들어 있는 폴더인지, 파이썬과 Oracle Client가 모두 64비트인지 확인하세요."
+            f" 원인: {e}"
         )
         sys.exit(1)
 
@@ -55,6 +81,8 @@ def get_connection(config: configparser.ConfigParser, section: str):
         return conn
     except Exception as e:
         print(f"{section} DB 연결 오류: {e}")
+        if oracledb.is_thin_mode() and any(code in str(e) for code in THICK_REQUIRED_CODES):
+            print("  -> Thin 모드로는 접속할 수 없는 DB입니다. config.ini의 [ORACLE] CLIENT_LIB_DIR에 Oracle Client 폴더를 지정하세요.")
         sys.exit(1)
 
 
