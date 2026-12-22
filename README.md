@@ -24,7 +24,7 @@ Oracle DB의 두 스키마(Source vs Target)를 비교하여 차이점(Diff) 리
 
 ### 1. 필수 요구 사항
 *   Python 3.10+
-*   Oracle Instant Client **불필요** (`python-oracledb` Thin 모드 기본 지원)
+*   기본은 Oracle Client가 필요 없는 Thin 모드 (접속할 수 없는 DB라면 [Thick 모드](#thin-모드로-접속할-수-없을-때-thick-모드) 사용)
 
 ### 2. 라이브러리 설치
 ```bash
@@ -47,6 +47,18 @@ USER = target_user
 PASSWORD = target_password
 DSN = 192.168.0.2:1521/dev
 ```
+
+### Thin 모드로 접속할 수 없을 때 (Thick 모드)
+`DPY-3010`(12.1보다 오래된 DB), `DPY-3015`(오래된 비밀번호 방식), `DPY-3001`·`ORA-12660`(네트워크 암호화) 오류가 나면 Oracle Client를 쓰는 Thick 모드로 바꿔야 합니다. `config.ini`에 `oci.dll`이 들어 있는 폴더를 적습니다. 환경 변수 `ORACLE_CLIENT_LIB_DIR`로 지정해도 됩니다.
+
+```ini
+[ORACLE]
+CLIENT_LIB_DIR = C:\oracle\instantclient_19_28
+```
+
+*   설치형 Oracle Client는 보통 설치 폴더 아래의 `bin`입니다. Windows에서는 `where.exe oci.dll`로 찾을 수 있습니다.
+*   `PATH`에 등록된 Oracle Client를 그대로 쓰려면 `auto`로 지정합니다.
+*   파이썬과 Oracle Client가 모두 64비트여야 합니다. 11.2 DB에는 19 버전 Client를 쓰세요. (21은 12.1 이상, 23은 19 이상만 접속)
 
 ## ▶️ 실행 방법
 
