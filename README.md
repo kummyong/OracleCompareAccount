@@ -1,17 +1,18 @@
 # Oracle Schema & PL/SQL Comparison Tool
 
 Oracle DB의 두 스키마(Source vs Target)를 비교하여 차이점(Diff) 리포트를 생성하는 파이썬 도구입니다.
-테이블, 제약조건, 인덱스, 뷰, 시퀀스 및 PL/SQL 코드를 비교하고, 결과를 **Markdown 보고서**와 **LLM 분석용 JSON**으로 출력합니다.
+테이블, 제약조건, 인덱스, 뷰, 시퀀스, PL/SQL, Materialized View, 시노님, 파티션, 주석, 권한을 비교하고, 결과를 **Markdown 보고서**와 **LLM 분석용 JSON**으로 출력합니다.
 
 ## 🚀 주요 기능
 *   **테이블 컬럼 단위 Diff:** `NUMBER(p,s)`, `VARCHAR2(n CHAR/BYTE)`, `DATE`, `CLOB`, `DEFAULT` 값을 정확히 포맷하고 `BIN$` 휴지통 테이블을 제외한 뒤 추가/삭제/변경 컬럼만 추출
 *   **제약조건 & 인덱스 정밀 비교:** 컬럼 구성(`USER_CONS_COLUMNS`, `USER_IND_COLUMNS`), FK 참조 대상/DELETE_RULE, CHECK 조건식, 함수 기반 인덱스 표현식 포함 및 `SYS_C00...` 자동 생성 이름 정규화
 *   **뷰 & 시퀀스 비교:** `USER_VIEWS` 소스 Diff 및 `USER_SEQUENCES` 속성 비교
-*   **스키마명이 달라도 정확한 비교:** 기본값·CHECK 조건·인덱스 표현식·뷰·FK 대상에서 접속 스키마 접두어(`"SCOTT".`)를 제거하고, IDENTITY 컬럼의 내부 시퀀스(`ISEQ$$_nnn`)는 `DEFAULT IDENTITY`로 정규화하여 비교 (시퀀스 비교에서는 제외)
-*   **PL/SQL 비교:** Procedure, Function, Package, Trigger(활성 상태 포함) 소스 코드를 공백/개행 정규화 후 SHA-256 해시 및 Unified Diff로 비교
+*   **스키마명이 달라도 정확한 비교:** 기본값·CHECK 조건·인덱스 표현식·뷰·PL/SQL·FK 대상에서 접속 스키마 접두어(`"SCOTT".`)를 제거하고, IDENTITY 컬럼의 내부 시퀀스(`ISEQ$$_nnn`)는 `DEFAULT IDENTITY`로 정규화하여 비교 (시퀀스 비교에서는 제외). 문자열 값(`'SCOTT.A'`)은 바꾸지 않고 그대로 비교
+*   **PL/SQL 비교:** Procedure, Function, Package, Type, Trigger(활성 상태 포함) 소스 코드를 공백/개행 정규화 후 SHA-256 해시 및 Unified Diff로 비교
+*   **참고 정보:** 컬럼 순서가 다른 테이블과 Target의 현재 번호가 뒤처진 시퀀스를 불일치로 세지 않고 따로 표시
 *   **가독성 높은 리포트:**
     *   `report.md`: 요약 대시보드, 접기/펼치기 기능이 적용된 상세 리포트
-    *   `report_llm.json`: LLM 분석에 최적화된 차이점 전용 JSON 데이터
+    *   `report_llm.json`: LLM 분석에 최적화된 차이점 전용 JSON 데이터. Source에만 있는 테이블의 컬럼과, 없거나 다른 뷰·PL/SQL의 Source 정의 포함
 *   **SQLite 테스트 모드 & 단위 테스트:** Oracle 없이 로컬에서 즉시 핵심 로직(`compare_core.py`) 검증 가능
 
 ## 📁 파일 구성
@@ -69,6 +70,22 @@ python oracle_compare.py
 실행 위치와 무관하게 스크립트 디렉토리의 `config.ini`를 읽고 같은 위치에 다음 파일을 생성합니다:
 *   `report.md`: 사람이 보기 편한 상세 보고서
 *   `report_llm.json`: LLM 분석용 데이터
+
+두 파일에는 PL/SQL 소스가 그대로 들어갑니다. 외부에 공유하거나 LLM에 붙여 넣기 전에 비밀번호 같은 값이 없는지 확인하세요.
+
+자동화에서 결과를 구분하려면 `--exit-code`를 붙입니다. 붙이지 않으면 차이가 있어도 0으로 끝납니다.
+
+| 종료 코드 | 의미 (`--exit-code` 사용 시) |
+|---|---|
+| 0 | 모두 일치 |
+| 1 | 접속 오류, 또는 비교하지 못한 항목이 있음 |
+| 2 | 잘못된 옵션 |
+| 3 | 불일치가 있음 |
+
+### 비교 범위와 한계
+*   Materialized View는 테이블 비교에서 빼고 따로 비교합니다. INTERVAL 파티션이 자동으로 만든 파티션은 비교하지 않습니다.
+*   권한은 이 스키마가 다른 계정에 준 객체 권한만 비교합니다. 시스템 권한, 롤, public 시노님, DB 링크, 작업(Job), 서브파티션 목록은 비교하지 않습니다.
+*   쿼리의 테이블 별칭이 스키마명과 같으면 접두어로 보고 지우므로 불일치로 나올 수 있습니다.
 
 ### 테스트 모드 (SQLite) & 단위 테스트
 ```bash

@@ -348,3 +348,159 @@ def test_thick_mode_errors_are_explained(monkeypatch, capsys):
     with pytest.raises(SystemExit):
         oracle_compare.get_connection(_oracle_config(), "SOURCE")
     assert "CLIENT_LIB_DIR" in capsys.readouterr().out
+
+
+def test_schema_prefix_in_string_literals_is_data():
+    strip = strip_schema_prefix
+    assert strip("x := 'HR.A' || HR.f(1)", "HR") == "x := 'HR.A' || f(1)"
+    assert strip("x := 'it''s HR.A'; HR.p;", "HR") == "x := 'it''s HR.A'; p;"
+    assert strip("x := q'[don't HR.A]'; HR.p;", "HR") == "x := q'[don't HR.A]'; p;"
+    assert strip("x := nq'!don't HR.A!'; HR.p;", "HR") == "x := nq'!don't HR.A!'; p;"
+    # 주석 안의 작은따옴표가 문자열 시작으로 읽히면 뒤의 접두어가 남는다
+    assert strip("-- don't\nHR.p;", "HR") == "-- don't\np;"
+    assert strip("/* don't\n HR.x */ \"HR\".\"P\"", "HR") == "/* don't\n x */ \"P\""
+    assert strip('OTHER.HR.X "MY HR.X" OTHER."HR"."X"', "HR") == 'OTHER.HR.X "MY HR.X" OTHER."HR"."X"'
+
+
+class _FakeDb:
+    """조회 대상 뷰 이름으로 행을 돌려주는 가짜 연결."""
+
+    def __init__(self, schema, rows, fail=()):
+        self.dsn, self.schema, self.rows, self.fail = schema, schema, rows, fail
+        self._result = []
+
+    def cursor(self):
+        return self
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        return False
+
+    def close(self):
+        pass
+
+    def execute(self, query):
+        import re
+
+        if "CURRENT_SCHEMA" in query:
+            self._result = [(self.schema,)]
+            return
+        view = re.search(r"FROM (\w+)", query).group(1)
+        if view in self.fail:
+            raise RuntimeError(f"ORA-00942: {view}")
+        rows = self.rows.get(view, [])
+        if "last_number" in query:
+            rows = self.rows.get("last_number", [])
+        self._result = rows
+
+    def fetchone(self):
+        return self._result[0]
+
+    def __iter__(self):
+        return iter(self._result)
+
+
+def _rows(schema, **changes):
+    col = lambda t, c: (t, c, "DATE", 7, None, None, None, None, "Y", None)
+    rows = {
+        "user_tab_columns": [col("T1", "A"), col("T1", "B")],
+        "user_source": [
+            ("P1", "PROCEDURE", f"PROCEDURE {schema}.P1 IS /* it's\n"),
+            ("P1", "PROCEDURE", f" ok */ BEGIN {schema}.p2; END;\n"),
+            ("TY1", "TYPE", f"TYPE {schema}.TY1 AS OBJECT (A NUMBER)"),
+            (f"SYS_PLSQL_{len(schema)}_1_1", "TYPE", "TYPE auto"),
+        ],
+        "user_mviews": [("MV1", "DEMAND", "FORCE", "IMMEDIATE", "N", f"SELECT * FROM {schema}.T1")],
+        "user_synonyms": [("S1", schema, "T1", None), ("S2", "COMMON", "C", None), ("S3", "X", "Y", "LNK")],
+        "user_part_key_columns": [("T1", "A")],
+        "user_tab_partitions": [("T1", "P1", "10"), ("T1", f"SYS_P{len(schema)}", "20")],
+        "user_part_tables": [("T1", "RANGE", "NONE", None)],
+        "user_tab_comments": [("T1", "테이블 설명"), ("MV1", f"snapshot table for snapshot {schema}.MV1")],
+        "user_col_comments": [("T1", "A", "컬럼 설명")],
+        "user_tab_privs_made": [("T1", "SELECT", "APP", "NO")],
+        "last_number": [("SEQ1", 100, 1), ("SEQ_DOWN", -5, -1), ("ISEQ$$_1", 9, 1)],
+    }
+    rows.update(changes)
+    return rows
+
+
+@pytest.fixture
+def run_main(monkeypatch, tmp_path):
+    def run(src, tgt, *argv):
+        dbs = {"SOURCE": src, "TARGET": tgt}
+        monkeypatch.setattr(oracle_compare, "load_config", lambda: None)
+        monkeypatch.setattr(oracle_compare, "get_connection", lambda _cfg, section: dbs[section])
+        monkeypatch.setattr(oracle_compare, "REPORT_FILE", str(tmp_path / "r.md"))
+        monkeypatch.setattr(oracle_compare, "LLM_REPORT_FILE", str(tmp_path / "r.json"))
+        code = oracle_compare.main(list(argv))
+        return code, json.loads((tmp_path / "r.json").read_text("utf-8")), (tmp_path / "r.md").read_text("utf-8")
+
+    return run
+
+
+def test_same_objects_in_differently_named_schemas_match(run_main):
+    code, data, _md = run_main(_FakeDb("HR", _rows("HR")), _FakeDb("HR_DEV", _rows("HR_DEV")), "--exit-code")
+    assert not any(data["details"].values()), data["details"]
+    assert code == 0
+    assert data["summary_stats"]["plsql"]["total"] == 2  # 자동 생성 TYPE은 제외
+    for key in ("mviews", "partitions", "grants"):
+        assert data["summary_stats"][key]["match"] == 1
+    assert data["summary_stats"]["synonyms"]["match"] == 3
+    assert data["summary_stats"]["comments"]["match"] == 2
+    assert data["notes"] == {"column_order": [], "sequence_behind": []}
+
+
+def test_report_has_definitions_needed_to_write_ddl(run_main):
+    tgt = _rows("HR_DEV", user_tab_columns=[], user_source=[("P1", "PROCEDURE", "PROCEDURE P1 IS BEGIN NULL; END;")])
+    code, data, md = run_main(_FakeDb("HR", _rows("HR")), _FakeDb("HR_DEV", tgt), "--exit-code")
+    assert code == oracle_compare.EXIT_DIFFERENT
+    assert list(data["details"]["tables"][0]["columns"]) == ["A", "B"]
+    plsql = {i["name"]: i for i in data["details"]["plsql"]}
+    assert "BEGIN p2; END;" in plsql["P1 (PROCEDURE)"]["source_definition"]
+    assert plsql["TY1 (TYPE)"]["source_definition"] == "TYPE TY1 AS OBJECT (A NUMBER)"
+    assert "TYPE TY1 AS OBJECT" in md
+    # 옵션이 없으면 차이가 있어도 전처럼 0
+    assert run_main(_FakeDb("HR", _rows("HR")), _FakeDb("HR_DEV", tgt))[0] == 0
+
+
+def test_new_sections_report_differences(run_main):
+    tgt = _rows(
+        "HR_DEV",
+        user_mviews=[("MV1", "COMMIT", "FAST", "IMMEDIATE", "N", "SELECT * FROM T1")],
+        user_synonyms=[("S1", "HR", "T1", None)],
+        user_tab_partitions=[("T1", "P1", "10")],
+        user_col_comments=[("T1", "A", "다른 설명")],
+        user_tab_privs_made=[("T1", "SELECT", "APP", "YES")],
+    )
+    _code, data, _md = run_main(_FakeDb("HR", _rows("HR")), _FakeDb("HR_DEV", tgt))
+    for key in ("mviews", "partitions", "comments", "grants"):
+        assert data["summary_stats"][key]["diff"] == 1, key
+    # Target 시노님이 Source 스키마를 직접 가리키면 차이로 보여야 함
+    assert next(i for i in data["details"]["synonyms"] if i["name"] == "S1")["status"] == "DIFF"
+
+
+def test_column_order_and_sequence_position_are_notes_only(run_main):
+    base = _rows("HR_DEV")
+    tgt = _rows(
+        "HR_DEV",
+        user_tab_columns=list(reversed(base["user_tab_columns"])),
+        last_number=[("SEQ1", 50, 1), ("SEQ_DOWN", -1, -1)],
+    )
+    code, data, md = run_main(_FakeDb("HR", _rows("HR")), _FakeDb("HR_DEV", tgt), "--exit-code")
+    assert code == 0
+    assert data["notes"]["column_order"] == [{"name": "T1", "source": ["A", "B"], "target": ["B", "A"]}]
+    assert [n["name"] for n in data["notes"]["sequence_behind"]] == ["SEQ1", "SEQ_DOWN"]
+    assert "| SEQ1 | 100 | 50 |" in md
+
+
+def test_failed_optional_query_is_reported_not_hidden(run_main):
+    src = _FakeDb("HR", _rows("HR"))
+    tgt = _FakeDb("HR_DEV", _rows("HR_DEV"), fail=("user_synonyms",))
+    code, data, md = run_main(src, tgt, "--exit-code")
+    assert code == oracle_compare.EXIT_INCOMPLETE
+    assert "synonyms" not in data["summary_stats"]
+    assert data["skipped"][0]["name"] == "시노님"
+    assert "비교하지 못한 항목" in md and "ORA-00942" in md
+    assert data["summary_stats"]["grants"]["match"] == 1  # 나머지는 계속 비교

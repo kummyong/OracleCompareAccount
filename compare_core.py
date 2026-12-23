@@ -34,18 +34,37 @@ def is_identity_sequence_name(name: str) -> bool:
     return bool(name and _IDENTITY_SEQ_RE.match(name))
 
 
+# 주석, 문자열(q'[...]' 포함), 큰따옴표 이름. 주석 안의 작은따옴표를 문자열 시작으로 오인하지 않도록 함께 찾는다.
+_SQL_TOKEN = (
+    r"(?P<comment>--[^\n]*|/\*.*?\*/)"
+    r"|(?P<literal>(?<![A-Za-z0-9_$#])n?q'(?:\[.*?\]|\{.*?\}|<.*?>|\(.*?\)|(?P<q>[^\s\[{<(]).*?(?P=q))'"
+    r"|'(?:[^']|'')*')"
+)
+
+
 def strip_schema_prefix(text, schema):
     """Remove references to the connected schema ("SCOTT". / SCOTT.) from text.
 
     Source와 Target의 스키마명이 다르면(scott vs scott_dev) 정의가 같아도 불일치로
     판정되므로, 비교 전에 자기 스키마 접두어를 제거한다.
+    문자열 값('SCOTT.A')은 데이터이므로 바꾸지 않는다.
     """
     if not text or not schema:
         return text
     escaped = re.escape(schema)
-    text = re.sub(rf'"{escaped}"\.', "", text, flags=re.IGNORECASE)
-    text = re.sub(rf'(?<![A-Za-z0-9_$#"]){escaped}\.', "", text, flags=re.IGNORECASE)
-    return text
+    prefix = rf'(?<![A-Za-z0-9_$#".])(?:"{escaped}"|{escaped})\s*\.\s*'
+    pattern = re.compile(
+        rf'{_SQL_TOKEN}|(?P<prefix>{prefix})|(?P<quoted>"[^"]*")', re.IGNORECASE | re.DOTALL
+    )
+
+    def replace(match):
+        if match.lastgroup == "prefix":
+            return ""
+        if match.group("comment"):
+            return re.sub(prefix, "", match.group(0), flags=re.IGNORECASE)
+        return match.group(0)
+
+    return pattern.sub(replace, text)
 
 
 def normalize_default(data_default, schema=None):
@@ -188,10 +207,12 @@ def compare_table_metadata(src_tables: dict, tgt_tables: dict):
         if table not in src_tables:
             item["status"] = "TARGET_ONLY"
             item["detail"] = f"Target에만 존재 ({len(tgt_tables[table])}개 컬럼)"
+            item["columns"] = tgt_tables[table]
             stats["tgt_only"] += 1
         elif table not in tgt_tables:
             item["status"] = "SOURCE_ONLY"
             item["detail"] = f"Source에만 존재 ({len(src_tables[table])}개 컬럼)"
+            item["columns"] = src_tables[table]  # 컬럼 순서대로 (CREATE TABLE 작성용)
             stats["src_only"] += 1
         else:
             src_cols = src_tables[table]
@@ -244,6 +265,17 @@ def compare_table_metadata(src_tables: dict, tgt_tables: dict):
     return stats, results
 
 
+def find_column_order_differences(src_tables: dict, tgt_tables: dict) -> list:
+    """Return tables whose shared columns are laid out in a different order."""
+    notes = []
+    for table in sorted(set(src_tables) & set(tgt_tables)):
+        src_order = [c for c in src_tables[table] if c in tgt_tables[table]]
+        tgt_order = [c for c in tgt_tables[table] if c in src_tables[table]]
+        if src_order != tgt_order:
+            notes.append({"name": table, "source": src_order, "target": tgt_order})
+    return notes
+
+
 def compare_source_objects(src_objs: dict, tgt_objs: dict, normalize_fn=normalize_source):
     """Compare source-based objects (PL/SQL, Views, etc.) with whitespace normalization."""
     results = []
@@ -258,6 +290,7 @@ def compare_source_objects(src_objs: dict, tgt_objs: dict, normalize_fn=normaliz
             stats["tgt_only"] += 1
         elif key not in tgt_objs:
             item["status"] = "SOURCE_ONLY"
+            item["source_definition"] = src_objs[key]["source"]
             stats["src_only"] += 1
         else:
             src_code = normalize_fn(src_objs[key]["source"])
@@ -275,6 +308,7 @@ def compare_source_objects(src_objs: dict, tgt_objs: dict, normalize_fn=normaliz
                     lineterm="",
                 )
                 item["diff_text"] = "\n".join(diff)
+                item["source_definition"] = src_objs[key]["source"]
                 stats["diff"] += 1
             else:
                 item["status"] = "MATCH"
@@ -347,6 +381,9 @@ def write_section_source(f, title: str, stats: dict, results: list):
     for item in diff_items:
         if item["status"] == "SOURCE_ONLY":
             f.write(f"### 🔴 {item['name']}\n- **결과:** Source에만 존재함\n\n")
+            f.write("<details><summary><b>Source 정의 보기</b></summary>\n\n```sql\n")
+            f.write(normalize_source(item.get("source_definition", "")))
+            f.write("\n```\n</details>\n\n")
         elif item["status"] == "TARGET_ONLY":
             f.write(f"### 🔴 {item['name']}\n- **결과:** Target에만 존재함\n\n")
         elif item["status"] == "DIFF":
@@ -368,6 +405,33 @@ def write_section_source(f, title: str, stats: dict, results: list):
     f.write("---\n\n")
 
 
+def write_section_notes(f, notes: dict):
+    """Write informational differences that are not counted as mismatches."""
+    f.write("## 참고 (불일치로 세지 않음)\n\n")
+    order = notes.get("column_order", [])
+    f.write("### 컬럼 순서가 다른 테이블\n\n")
+    if order:
+        f.write("컬럼명을 적지 않은 `INSERT`나 `SELECT *`를 쓰면 값이 뒤바뀔 수 있습니다.\n\n")
+        f.write("| 테이블 | Source 순서 | Target 순서 |\n| :--- | :--- | :--- |\n")
+        for n in order:
+            f.write(
+                f"| {_escape_md_cell(n['name'])} | {_escape_md_cell(', '.join(n['source']))} "
+                f"| {_escape_md_cell(', '.join(n['target']))} |\n"
+            )
+    else:
+        f.write("없음\n")
+    seqs = notes.get("sequence_behind", [])
+    f.write("\n### Target의 현재 번호가 뒤처진 시퀀스\n\n")
+    if seqs:
+        f.write("데이터를 옮긴 뒤 그대로 쓰면 이미 있는 번호가 다시 나와 키가 중복될 수 있습니다.\n\n")
+        f.write("| 시퀀스 | Source LAST_NUMBER | Target LAST_NUMBER |\n| :--- | ---: | ---: |\n")
+        for n in seqs:
+            f.write(f"| {_escape_md_cell(n['name'])} | {n['source']} | {n['target']} |\n")
+    else:
+        f.write("없음\n")
+    f.write("\n")
+
+
 def write_reports(
     report_path: str,
     llm_report_path: str,
@@ -376,6 +440,8 @@ def write_reports(
     sections: list,
     invalid_objects=None,
     title: str = "🔍 Oracle DB 비교 리포트",
+    notes=None,
+    skipped=None,
 ):
     """Write both LLM-friendly JSON report and human-readable Markdown report.
 
@@ -385,6 +451,8 @@ def write_reports(
       - kind: 'metadata' or 'source'
       - stats: stats dict
       - results: results list
+    notes: 불일치로 세지 않는 참고 정보 (column_order, sequence_behind)
+    skipped: 조회 오류로 비교하지 못한 항목 [{"name", "error"}]
     """
     timestamp = datetime.now()
     summary_stats = {s["key"]: s["stats"] for s in sections}
@@ -403,6 +471,10 @@ def write_reports(
     }
     if invalid_objects is not None:
         llm_data["invalid_objects"] = invalid_objects
+    if notes is not None:
+        llm_data["notes"] = notes
+    if skipped:
+        llm_data["skipped"] = skipped
 
     with open(llm_report_path, "w", encoding="utf-8") as f_json:
         json.dump(llm_data, f_json, indent=2, ensure_ascii=False)
@@ -414,6 +486,11 @@ def write_reports(
         f.write(f"- **Target:** `{target_label}`\n\n")
 
         f.write("## 0. 종합 요약\n\n")
+        if skipped:
+            f.write("> ⚠️ **조회 오류로 비교하지 못한 항목이 있습니다.** 아래 표에는 들어 있지 않습니다.\n>\n")
+            for s in skipped:
+                f.write(f"> - {s['name']}: {_escape_md_cell(s['error'])}\n")
+            f.write("\n")
         f.write("| 구분 | 전체 | ✅ 일치 | 🔴 불일치 (누락/변경) |\n| :--- | :---: | :---: | :---: |\n")
         for s in sections:
             st = s["stats"]
@@ -439,3 +516,6 @@ def write_reports(
                 write_section_source(f, s["title"], s["stats"], s["results"])
             else:
                 write_section_metadata(f, s["title"], s["stats"], s["results"])
+
+        if notes is not None:
+            write_section_notes(f, notes)
