@@ -1,7 +1,9 @@
 """Oracle schema & PL/SQL comparison tool using python-oracledb."""
 
+import argparse
 import configparser
 import os
+import re
 import sys
 
 from compare_core import (
@@ -9,9 +11,11 @@ from compare_core import (
     compare_common_metadata,
     compare_source_objects,
     compare_table_metadata,
+    find_column_order_differences,
     format_oracle_data_type,
     is_identity_sequence_name,
     is_system_generated_name,
+    normalize_source,
     strip_schema_prefix,
     write_reports,
 )
@@ -21,6 +25,10 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 REPORT_FILE = os.path.join(BASE_DIR, "report.md")
 LLM_REPORT_FILE = os.path.join(BASE_DIR, "report_llm.json")
 CONFIG_FILE = os.path.join(BASE_DIR, "config.ini")
+
+# --exit-code를 줬을 때의 종료 코드. 1은 접속 오류 등, 2는 잘못된 옵션(argparse)이 이미 쓴다.
+EXIT_INCOMPLETE = 1
+EXIT_DIFFERENT = 3
 
 
 def load_config(config_path: str = CONFIG_FILE) -> configparser.ConfigParser:
@@ -86,6 +94,10 @@ def get_connection(config: configparser.ConfigParser, section: str):
         sys.exit(1)
 
 
+# Oracle이 자동으로 만드는 TYPE 이름 (SYS_PLSQL_12345_9_1, SYSTP...==)
+_AUTO_TYPE_RE = re.compile(r"^(?:SYS_PLSQL_|SYSTP)")
+
+
 def fetch_current_schema(cursor) -> str:
     """Return the schema the session resolves unqualified names against."""
     cursor.execute("SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') FROM dual")
@@ -109,6 +121,7 @@ def fetch_table_metadata(cursor, schema=None) -> dict:
     FROM user_tab_columns c
     INNER JOIN user_tables t ON t.table_name = c.table_name
     WHERE c.table_name NOT LIKE 'BIN$%'
+      AND c.table_name NOT IN (SELECT mview_name FROM user_mviews)
     ORDER BY c.table_name, c.column_id
     """
     cursor.execute(query)
@@ -332,7 +345,133 @@ def fetch_sequences(cursor) -> dict:
     return sequences
 
 
-def fetch_plsql_source(cursor) -> dict:
+def fetch_sequence_positions(cursor) -> dict:
+    """Fetch {sequence_name: (last_number, increment_by)}, without identity sequences."""
+    cursor.execute("SELECT sequence_name, last_number, increment_by FROM user_sequences")
+    return {n: (last, inc) for n, last, inc in cursor if not is_identity_sequence_name(n)}
+
+
+def find_sequences_behind(src: dict, tgt: dict) -> list:
+    """Return sequences whose Target position has not reached the Source position."""
+    behind = []
+    for name in sorted(set(src) & set(tgt)):
+        (src_last, src_inc), (tgt_last, _) = src[name], tgt[name]
+        if (tgt_last < src_last) if src_inc > 0 else (tgt_last > src_last):
+            behind.append({"name": name, "source": src_last, "target": tgt_last})
+    return behind
+
+
+def fetch_mviews(cursor, schema=None) -> dict:
+    """Fetch materialized view queries with their refresh settings."""
+    cursor.execute("""
+    SELECT mview_name, refresh_mode, refresh_method, build_mode, rewrite_enabled, query
+    FROM user_mviews
+    ORDER BY mview_name
+    """)
+    mviews = {}
+    for name, mode, method, build, rewrite, query in cursor:
+        header = f"-- REFRESH {method} ON {mode}, BUILD {build}, QUERY REWRITE {rewrite}\n"
+        mviews[name] = {
+            "type": "MATERIALIZED VIEW",
+            "source": header + strip_schema_prefix(str(query or ""), schema),
+        }
+    return mviews
+
+
+def fetch_synonyms(cursor, schema=None) -> dict:
+    """Fetch private synonyms and what they point to."""
+    cursor.execute("""
+    SELECT synonym_name, table_owner, table_name, db_link
+    FROM user_synonyms
+    ORDER BY synonym_name
+    """)
+    synonyms = {}
+    for name, owner, table, db_link in cursor:
+        own = owner and schema and owner.upper() == schema.upper() and not db_link
+        target = table if own or not owner else f"{owner}.{table}"
+        synonyms[name] = f"FOR {target}" + (f"@{db_link}" if db_link else "")
+    return synonyms
+
+
+def fetch_partitions(cursor, schema=None) -> dict:
+    """Fetch partitioning method, keys and partitions of partitioned tables."""
+    cursor.execute("""
+    SELECT name, column_name
+    FROM user_part_key_columns
+    WHERE object_type = 'TABLE' AND name NOT LIKE 'BIN$%'
+    ORDER BY name, column_position
+    """)
+    keys = {}
+    for table, column in cursor:
+        keys.setdefault(table, []).append(column)
+
+    # INTERVAL 파티션이 자동으로 만든 것은 데이터에 따라 달라지므로 제외
+    cursor.execute("""
+    SELECT table_name, partition_name, high_value
+    FROM user_tab_partitions
+    WHERE table_name NOT LIKE 'BIN$%' AND interval = 'NO'
+    ORDER BY table_name, partition_position
+    """)
+    parts = {}
+    for table, partition, high_value in cursor:
+        label = "(자동 이름)" if re.match(r"SYS_P\d+$", partition) else partition
+        if high_value:
+            label += f" <{' '.join(str(high_value).split())}>"
+        parts.setdefault(table, []).append(label)
+
+    cursor.execute("""
+    SELECT table_name, partitioning_type, subpartitioning_type, interval
+    FROM user_part_tables
+    WHERE table_name NOT LIKE 'BIN$%'
+    ORDER BY table_name
+    """)
+    result = {}
+    for table, method, sub_method, interval in cursor:
+        text = f"{method} ({', '.join(keys.get(table, []))})"
+        if interval:
+            text += f" INTERVAL {strip_schema_prefix(str(interval), schema)}"
+        if sub_method and sub_method != "NONE":
+            text += f" SUBPARTITION BY {sub_method}"
+        result[table] = f"{text}: {', '.join(parts.get(table, []))}"
+    return result
+
+
+def fetch_comments(cursor) -> dict:
+    """Fetch table and column comments."""
+    comments = {}
+    cursor.execute("""
+    SELECT table_name, comments
+    FROM user_tab_comments
+    WHERE comments IS NOT NULL AND table_name NOT LIKE 'BIN$%'
+    """)
+    for table, text in cursor:
+        # Materialized View에 자동으로 붙는 주석에는 스키마명이 들어 있어 항상 달라지므로 제외
+        if not text.startswith("snapshot table for snapshot "):
+            comments[table] = normalize_source(text)
+    cursor.execute("""
+    SELECT table_name, column_name, comments
+    FROM user_col_comments
+    WHERE comments IS NOT NULL AND table_name NOT LIKE 'BIN$%'
+    """)
+    for table, column, text in cursor:
+        comments[f"{table}.{column}"] = normalize_source(text)
+    return comments
+
+
+def fetch_grants(cursor) -> dict:
+    """Fetch object privileges this schema granted to others."""
+    cursor.execute("""
+    SELECT table_name, privilege, grantee, grantable
+    FROM user_tab_privs_made
+    WHERE table_name NOT LIKE 'BIN$%' AND privilege != 'INHERIT PRIVILEGES'
+    """)
+    return assign_unique_keys(
+        (f"{table}: {privilege} → {grantee}", "WITH GRANT OPTION" if grantable == "YES" else "GRANT")
+        for table, privilege, grantee, grantable in cursor
+    )
+
+
+def fetch_plsql_source(cursor, schema=None) -> dict:
     """Fetch PL/SQL source code and attach trigger ENABLED/DISABLED status."""
     trigger_status = {}
     cursor.execute("SELECT trigger_name, status FROM user_triggers")
@@ -342,12 +481,14 @@ def fetch_plsql_source(cursor) -> dict:
     query = """
     SELECT name, type, text
     FROM user_source
-    WHERE type IN ('PROCEDURE', 'FUNCTION', 'PACKAGE', 'PACKAGE BODY', 'TRIGGER')
+    WHERE type IN ('PROCEDURE', 'FUNCTION', 'PACKAGE', 'PACKAGE BODY', 'TRIGGER', 'TYPE', 'TYPE BODY')
     ORDER BY name, type, line
     """
     cursor.execute(query)
     plsql_objects = {}
     for name, obj_type, text in cursor:
+        if obj_type.startswith("TYPE") and _AUTO_TYPE_RE.match(name):
+            continue
         key = f"{name} ({obj_type})"
         if key not in plsql_objects:
             header = ""
@@ -355,6 +496,9 @@ def fetch_plsql_source(cursor) -> dict:
                 header = f"-- TRIGGER_STATUS: {trigger_status[name]}\n"
             plsql_objects[key] = {"type": obj_type, "source": header}
         plsql_objects[key]["source"] += text or ""
+    # 여러 줄에 걸친 주석과 문자열을 구분하려면 줄을 모두 합친 뒤 처리해야 한다
+    for obj in plsql_objects.values():
+        obj["source"] = strip_schema_prefix(obj["source"], schema)
     return plsql_objects
 
 
@@ -369,15 +513,27 @@ def fetch_invalid_objects(cursor) -> list:
     return [f"{row[0]}: {row[1]}" for row in cursor]
 
 
-def run_compare(conn_src, conn_tgt):
+def run_compare(conn_src, conn_tgt) -> dict:
+    """Compare both schemas, write the reports and return {"mismatches", "skipped"}."""
+    skipped = []
+
+    def optional(name, fetch, compare):
+        """추가 항목은 조회에 실패해도 나머지 비교를 계속하고, 비교하지 못했다고 남긴다."""
+        try:
+            return compare(fetch(cur_src, schema_src), fetch(cur_tgt, schema_tgt))
+        except Exception as e:
+            print(f"  [경고] {name} 비교를 건너뜁니다: {e}")
+            skipped.append({"name": name, "error": str(e)})
+            return None
+
     with conn_src.cursor() as cur_src, conn_tgt.cursor() as cur_tgt:
         schema_src = fetch_current_schema(cur_src)
         schema_tgt = fetch_current_schema(cur_tgt)
 
         print("\n메타데이터를 추출 및 비교 중...")
-        stat_tab, res_tab = compare_table_metadata(
-            fetch_table_metadata(cur_src, schema_src), fetch_table_metadata(cur_tgt, schema_tgt)
-        )
+        tables_src = fetch_table_metadata(cur_src, schema_src)
+        tables_tgt = fetch_table_metadata(cur_tgt, schema_tgt)
+        stat_tab, res_tab = compare_table_metadata(tables_src, tables_tgt)
         stat_cons, res_cons = compare_common_metadata(
             fetch_constraints(cur_src, schema_src), fetch_constraints(cur_tgt, schema_tgt)
         )
@@ -391,11 +547,29 @@ def run_compare(conn_src, conn_tgt):
             fetch_sequences(cur_src), fetch_sequences(cur_tgt)
         )
         stat_plsql, res_plsql = compare_source_objects(
-            fetch_plsql_source(cur_src), fetch_plsql_source(cur_tgt)
+            fetch_plsql_source(cur_src, schema_src), fetch_plsql_source(cur_tgt, schema_tgt)
         )
         invalid_objects = {
             "source": fetch_invalid_objects(cur_src),
             "target": fetch_invalid_objects(cur_tgt),
+        }
+        extra = [
+            ("mviews", "8. Materialized View 비교", "source",
+             optional("Materialized View", fetch_mviews, compare_source_objects)),
+            ("synonyms", "9. 시노님 (Synonym) 비교", "metadata",
+             optional("시노님", fetch_synonyms, compare_common_metadata)),
+            ("partitions", "10. 파티션 (Partition) 비교", "metadata",
+             optional("파티션", fetch_partitions, compare_common_metadata)),
+            ("comments", "11. 주석 (Comment) 비교", "metadata",
+             optional("주석", lambda cur, _schema: fetch_comments(cur), compare_common_metadata)),
+            ("grants", "12. 권한 (Grant) 비교", "metadata",
+             optional("권한", lambda cur, _schema: fetch_grants(cur), compare_common_metadata)),
+        ]
+        notes = {
+            "column_order": find_column_order_differences(tables_src, tables_tgt),
+            "sequence_behind": optional(
+                "시퀀스 현재 번호", lambda cur, _schema: fetch_sequence_positions(cur), find_sequences_behind
+            ) or [],
         }
 
     sections = [
@@ -406,6 +580,9 @@ def run_compare(conn_src, conn_tgt):
         {"key": "sequences", "title": "6. 시퀀스 (Sequence) 비교", "kind": "metadata", "stats": stat_seqs, "results": res_seqs},
         {"key": "plsql", "title": "7. PL/SQL 소스 코드 비교", "kind": "source", "stats": stat_plsql, "results": res_plsql},
     ]
+    for key, title, kind, compared in extra:
+        if compared is not None:
+            sections.append({"key": key, "title": title, "kind": kind, "stats": compared[0], "results": compared[1]})
 
     print("Markdown 및 JSON 리포트 생성 중...")
     write_reports(
@@ -415,10 +592,24 @@ def run_compare(conn_src, conn_tgt):
         target_label=conn_tgt.dsn,
         sections=sections,
         invalid_objects=invalid_objects,
+        notes=notes,
+        skipped=skipped,
     )
+    return {
+        "mismatches": sum(s["stats"]["total"] - s["stats"]["match"] for s in sections),
+        "skipped": skipped,
+    }
 
 
-def main():
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description="Oracle 스키마 및 PL/SQL 비교 도구")
+    parser.add_argument(
+        "--exit-code",
+        action="store_true",
+        help=f"불일치가 있으면 {EXIT_DIFFERENT}, 비교하지 못한 항목이 있으면 {EXIT_INCOMPLETE}로 끝냅니다 (기본은 0)",
+    )
+    args = parser.parse_args(argv)
+
     print("=== Oracle 스키마 및 PL/SQL 비교 도구 ===")
     config = load_config()
 
@@ -426,7 +617,7 @@ def main():
     conn_tgt = None
     try:
         conn_tgt = get_connection(config, "TARGET")
-        run_compare(conn_src, conn_tgt)
+        outcome = run_compare(conn_src, conn_tgt)
     finally:
         for conn in (conn_tgt, conn_src):
             if conn is not None:
@@ -437,7 +628,16 @@ def main():
 
     print(f"\n✅ 비교 완료! 리포트가 생성되었습니다: {REPORT_FILE}")
     print(f"   LLM용 JSON 리포트: {LLM_REPORT_FILE}")
+    print(f"   불일치 {outcome['mismatches']}건")
+    if outcome["skipped"]:
+        print(f"   ⚠️ 비교하지 못한 항목: {', '.join(s['name'] for s in outcome['skipped'])}")
+
+    if not args.exit_code:
+        return 0
+    if outcome["skipped"]:
+        return EXIT_INCOMPLETE
+    return EXIT_DIFFERENT if outcome["mismatches"] else 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
